@@ -398,3 +398,30 @@ CREATE TABLE IF NOT EXISTS api_keys (
   uses         INTEGER NOT NULL DEFAULT 0,
   created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- Twilio click-to-call and SMS
+ALTER TABLE users ADD COLUMN IF NOT EXISTS phone TEXT DEFAULT '';
+CREATE TABLE IF NOT EXISTS calls (
+  id           SERIAL PRIMARY KEY,
+  contact_id   INTEGER REFERENCES contacts(id) ON DELETE CASCADE,
+  deal_id      INTEGER REFERENCES deals(id) ON DELETE SET NULL,
+  user_id      INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  direction    TEXT NOT NULL DEFAULT 'outbound',
+  from_number  TEXT, to_number TEXT, sid TEXT,
+  status       TEXT NOT NULL DEFAULT 'initiated',
+  duration     INTEGER NOT NULL DEFAULT 0,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+  ended_at     TIMESTAMPTZ
+);
+CREATE TABLE IF NOT EXISTS texts (
+  id           SERIAL PRIMARY KEY,
+  contact_id   INTEGER REFERENCES contacts(id) ON DELETE CASCADE,
+  deal_id      INTEGER REFERENCES deals(id) ON DELETE SET NULL,
+  user_id      INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  direction    TEXT NOT NULL,
+  from_number  TEXT, to_number TEXT, body TEXT NOT NULL, sid TEXT,
+  status       TEXT NOT NULL DEFAULT 'queued',
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS texts_contact_idx ON texts(contact_id, created_at);
+CREATE INDEX IF NOT EXISTS calls_contact_idx ON calls(contact_id, created_at);

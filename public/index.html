@@ -365,6 +365,7 @@ async function refresh(){
   if(!curDash || !byId(db.dashboards,curDash)) curDash = (db.dashboards[0]||{}).id;
   if(!curPipeline || !byId(db.pipelines,curPipeline)) curPipeline = (db.pipelines.find(p=>p.isDefault)||db.pipelines[0]||{}).id;
   STAGES = d.stages; SIGN_STAGES = d.signStages; integrations = d.integrations; MERGE_TAGS = d.mergeTags||[];
+  if(!TW.loaded){ await loadTwilio(); TW.loaded = true; }
   render();
 }
 const tryApi = async (fn) => { try{ return await fn(); } catch(e){ toast(e.message, true); throw e; } };
@@ -816,11 +817,12 @@ function openMore(){
 function openProfile(){
   const u = byId(db.users, me.id) || me;
   openDrawer(`${dhead('My profile', esc(u.email))}
+    <div class="field"><label>Mobile number (for click-to-call)</label><input id="pf-phone" value="${esc(u.phone||'')}" placeholder="(954) 555-0123"><div class="note" style="margin-top:4px">When you click Call on a contact, the CRM rings this number first, then connects you. Caller ID shown to the contact is the 27SQ number.</div></div>
     <div class="field"><label>Meeting booking link</label><input id="pf-booking" value="${esc(u.bookingUrl||'')}" placeholder="https://calendar.app.google/…"><div class="note" style="margin-top:4px">Google Calendar → Appointment schedules → share link. Used by the "Book a meeting" button and the <code>{{meeting_link}}</code> merge tag in emails and sequences.</div></div>
     <div class="field"><label class="inline"><input type="checkbox" id="pf-sync" ${u.calendarSync!==false?'checked':''}> Sync my Google Calendar (meetings with contacts get logged automatically)</label></div>
     ${integrations.calendar?'':'<p class="note">Calendar sync isn\'t connected yet — an admin can set it up under Settings.</p>'}
     <div class="row"><button class="btn primary" id="pf-save">Save</button></div>`);
-  drawer.querySelector('#pf-save').onclick = async ()=>{ await tryApi(()=>api('/api/me',{method:'PUT',body:{bookingUrl:dv('#pf-booking'),calendarSync:drawer.querySelector('#pf-sync').checked}})); await refresh(); closeDrawer(); toast('Profile saved'); };
+  drawer.querySelector('#pf-save').onclick = async ()=>{ await tryApi(()=>api('/api/me',{method:'PUT',body:{bookingUrl:dv('#pf-booking'),phone:dv('#pf-phone'),calendarSync:drawer.querySelector('#pf-sync').checked}})); await refresh(); closeDrawer(); toast('Profile saved'); };
 }
 function meetingsSection(){ return `<div class="section"><h3>Meetings</h3><div id="mt-list"><div class="empty">Loading…</div></div></div>`; }
 async function loadMeetings(params){
@@ -880,6 +882,13 @@ async function loadSettings(){
            <p class="note">In DocuSign → Settings → Apps and Keys: create an app, add an RSA keypair, note the Integration Key, your User ID and API Account ID. Then set:</p>
            <p class="note"><code>DS_INTEGRATION_KEY</code> <code>DS_USER_ID</code> <code>DS_ACCOUNT_ID</code> <code>DS_PRIVATE_KEY_B64</code> (base64 of the private key file) and <code>DS_ENV</code> = production (or demo for a sandbox).</p>`}
         <p class="note" style="margin-top:14px"><b>Status updates:</b> in DocuSign → Settings → Connect, add a configuration pointing at <code>${esc(s.webhookUrl)}</code>, format JSON, events: envelope sent/delivered/completed/declined/voided. Set an HMAC key there and put the same value in <code>DS_WEBHOOK_SECRET</code>${ds.webhookSecretSet?' (set)':' (not set)'}. Without Connect, use the Refresh button on each envelope.</p>
+      </div>
+      <div class="panel"><h3>Calling &amp; texting (Twilio)</h3>
+        ${(s.twilio||{}).configured ? `<div class="okbox">Connected — calls and texts go out from <b>${esc(s.twilio.number)}</b>${s.twilio.messagingService?' via your A2P messaging service':''}.</div>
+          <p class="note"><b>Inbound texts:</b> in Twilio Console → Phone Numbers → your number → Messaging → "A message comes in": Webhook, <code>${esc(s.twilio.webhooks.smsInbound)}</code>, HTTP POST. Call status callbacks are set automatically per call.</p>
+          <p class="note">Each user adds their mobile number under Settings → My profile; Call rings it first, then bridges to the contact.</p>`
+        : `<div class="warnbox">Not configured.</div>
+           <p class="note">Buy a local number in Twilio (Phone Numbers → Buy a number, voice + SMS). Then set <code>TWILIO_ACCOUNT_SID</code>, <code>TWILIO_AUTH_TOKEN</code> and <code>TWILIO_NUMBER</code> (E.164, e.g. +19545550123). For US business SMS, register A2P 10DLC (Messaging → Compliance) and set <code>TWILIO_MESSAGING_SERVICE_SID</code> once the campaign is approved. Until then Call works and Text falls back to your phone's SMS app.</p>`}
       </div>
       <div class="panel"><h3>Launchpad (onboarding handoff)</h3>
         ${(s.launchpad||{}).configured ? ((s.launchpad||{}).reachable ? `<div class="okbox">Connected to <a href="${esc(s.launchpad.url)}" target="_blank" rel="noopener">${esc(s.launchpad.url)}</a>. "Push to Launchpad" appears on Closed-won deals, and a workflow action can do it automatically.</div>` : `<div class="warnbox">Configured but Launchpad isn't reachable at ${esc(s.launchpad.url)}: ${esc(s.launchpad.error||'')}</div>`)
@@ -1307,6 +1316,26 @@ async function loadActivities(params){
 }
 const envStatusLabel = s => ({sent:'Sent, awaiting signature',delivered:'Opened by signer',completed:'Signed',declined:'Declined',voided:'Voided',created:'Draft'})[s] || s;
 
+/* ---------- Twilio: status + SMS thread ---------- */
+let TW = { configured:false, loaded:false };
+async function loadTwilio(){ try{ TW = Object.assign({ loaded:true }, await api('/api/twilio/status')); }catch(e){ TW = { configured:false, loaded:true }; } }
+function openTextThread(c){
+  const host = document.createElement('div'); host.className='panel'; host.style.marginTop='12px'; host.id='sms-panel';
+  host.innerHTML = `<div class="row" style="justify-content:space-between"><h3 style="margin:0">Text thread · ${esc(c.phone||'')}</h3><button class="btn sm" id="sms-close">Close</button></div>
+    <div id="sms-list" style="max-height:260px;overflow:auto;margin:10px 0;display:flex;flex-direction:column;gap:6px"><span class="note">Loading…</span></div>
+    <div class="row"><input id="sms-body" placeholder="Type a message…" maxlength="1600" style="flex:1"><button class="btn primary sm" id="sms-send">Send</button></div>
+    <div class="note" style="margin-top:6px">Sent from the 27SQ number; replies land here and on the timeline. Keep it conversational — one-to-one business texting only.</div>`;
+  const existing = drawer.querySelector('#sms-panel'); if(existing) existing.remove();
+  const anchor = drawer.querySelector('.row'); anchor.insertAdjacentElement('afterend', host);
+  const list = host.querySelector('#sms-list');
+  const draw = (msgs)=>{ list.innerHTML = msgs.length ? msgs.map(m=>`<div style="align-self:${m.direction==='outbound'?'flex-end':'flex-start'};max-width:80%;padding:7px 11px;border-radius:12px;background:${m.direction==='outbound'?'var(--magenta)':'var(--panel)'};color:${m.direction==='outbound'?'#fff':'inherit'};border:1px solid var(--line)"><div>${esc(m.body)}</div><div style="font-size:11px;opacity:.75;margin-top:2px">${m.direction==='outbound'?esc(m.by||'')+' · ':''}${esc(new Date(m.at).toLocaleString())}${m.direction==='outbound'?' · '+esc(m.status):''}</div></div>`).join('') : '<span class="note">No texts yet.</span>'; list.scrollTop=1e9; };
+  const load = async ()=>{ try{ draw(await api(`/api/contacts/${c.id}/texts`)); }catch(e){ list.innerHTML='<span class="note">'+esc(e.message)+'</span>'; } };
+  load(); const timer = setInterval(load, 15000);
+  host.querySelector('#sms-close').onclick = ()=>{ clearInterval(timer); host.remove(); };
+  const send = async ()=>{ const b = host.querySelector('#sms-body'); const body=b.value.trim(); if(!body) return; host.querySelector('#sms-send').disabled=true; try{ await api(`/api/contacts/${c.id}/sms`,{method:'POST',body:{body}}); b.value=''; await load(); loadActivities({contactId:c.id}); }catch(e){ toast(e.message||'Send failed', true); } host.querySelector('#sms-send').disabled=false; };
+  host.querySelector('#sms-send').onclick = send; host.querySelector('#sms-body').onkeydown = e=>{ if(e.key==='Enter'){ e.preventDefault(); send(); } };
+}
+
 async function openDetail(kind, id){
   if(kind==='deal'){
     const d = byId(db.deals,id); if(!d) return;
@@ -1360,7 +1389,7 @@ async function openDetail(kind, id){
     const co = byId(db.companies,c.companyId), ds = dealsOf.contact(c.id);
     const reopen = ()=>openDetail('contact',id);
     openDrawer(`${dhead(esc(fullName(c)), `${esc(c.title||'')}${c.title&&co?' at ':''}${co?`<a data-open-company="${co.id}">${esc(co.name)}</a>`:''}`)}
-    <div class="row"><button class="btn sm" id="c-edit">Edit</button>${c.phone?`<a class="btn sm" href="tel:${esc(c.phone)}" data-log-call="${c.id}">Call</a><a class="btn sm" href="sms:${esc(c.phone)}">Text</a>`:''}${c.email?`<button class="btn sm" id="c-email">Email</button><button class="btn sm" id="c-enroll">Enroll in sequence</button>`:''}${(byId(db.users,me.id)||{}).bookingUrl?`<a class="btn sm" href="${esc((byId(db.users,me.id)||{}).bookingUrl)}" target="_blank" rel="noopener">Book a meeting</a>`:''}${c.linkedin?`<a class="btn sm" href="${esc(c.linkedin)}" target="_blank" rel="noopener">LinkedIn</a>`:''}<button class="btn sm" id="c-newdeal">New deal</button></div>
+    <div class="row"><button class="btn sm" id="c-edit">Edit</button>${c.phone?(TW.configured?`<button class="btn sm" id="c-twcall" title="Rings your mobile, then connects">☎ Call</button><button class="btn sm" id="c-twtext">💬 Text</button>`:`<a class="btn sm" href="tel:${esc(c.phone)}" data-log-call="${c.id}">Call</a><a class="btn sm" href="sms:${esc(c.phone)}">Text</a>`):''}${c.email?`<button class="btn sm" id="c-email">Email</button><button class="btn sm" id="c-enroll">Enroll in sequence</button>`:''}${(byId(db.users,me.id)||{}).bookingUrl?`<a class="btn sm" href="${esc((byId(db.users,me.id)||{}).bookingUrl)}" target="_blank" rel="noopener">Book a meeting</a>`:''}${c.linkedin?`<a class="btn sm" href="${esc(c.linkedin)}" target="_blank" rel="noopener">LinkedIn</a>`:''}<button class="btn sm" id="c-newdeal">New deal</button></div>
     <div class="section"><h3>Details</h3><div class="kv">
       <span class="k">Email</span><span>${c.email?`<a href="mailto:${esc(c.email)}">${esc(c.email)}</a>`:'—'}</span>
       <span class="k">Phone</span><span>${c.phone?`<a href="tel:${esc(c.phone)}">${esc(c.phone)}</a>`:'—'}</span>
@@ -1383,6 +1412,8 @@ async function openDetail(kind, id){
     ${visitsSection()}
     ${activitySection()}`);
     drawer.querySelector('#c-edit').onclick = ()=>openForm('contact',id);
+    const twc = drawer.querySelector('#c-twcall'); if(twc) twc.onclick = async ()=>{ if(!(me.phone||'').trim()){ toast('Add your mobile number first: Settings → My profile', true); return; } twc.disabled=true; twc.textContent='Ringing you…'; try{ await api(`/api/contacts/${c.id}/call`,{method:'POST',body:{}}); toast('Answer your phone — connecting to '+(c.phone||'')); setTimeout(()=>loadActivities({contactId:c.id}), 3000); }catch(e){ toast(e.message||'Call failed', true); } setTimeout(()=>{ twc.disabled=false; twc.textContent='☎ Call'; }, 4000); };
+    const twt = drawer.querySelector('#c-twtext'); if(twt) twt.onclick = ()=>openTextThread(c);
     const lc = drawer.querySelector('[data-log-call]'); if(lc) lc.addEventListener('click', ()=>{ setTimeout(()=>{ if(confirm('Log this call on the contact?')){ const note=prompt('Call notes (optional)','')??''; api('/api/activities',{method:'POST',body:{contactId:c.id,type:'Call',text:'Called '+(c.phone||'')+(note?' — '+note:'')}}).then(()=>{ toast('Call logged'); loadActivities({contactId:c.id}); }).catch(()=>{}); } }, 1500); });
     loadMeetings({contactId:c.id}); loadVisits(c.id);
     const ce = drawer.querySelector('#c-email'); if(ce) ce.onclick = ()=>openCompose({contact:c, deal: ds.find(dealOpen)||null});

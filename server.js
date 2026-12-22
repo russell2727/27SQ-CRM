@@ -15,6 +15,7 @@ const catalog = require('./lib/catalog');
 const quotePdf = require('./lib/quote-pdf');
 const workflows = require('./lib/workflows');
 const launchpad = require('./lib/launchpad');
+const twilio = require('./lib/twilio');
 const calendar = require('./lib/calendar');
 const metrics = require('./lib/metrics');
 const mcp = require('./lib/mcp');
@@ -53,6 +54,18 @@ app.set('trust proxy', 1);
 // DocuSign Connect webhook needs the raw body for HMAC verification; mount before json().
 app.post('/api/docusign/webhook', express.raw({ type: '*/*', limit: '10mb' }), (req, res, next) => handleWebhook(req, res).catch(next));
 
+// Twilio webhooks are form-encoded and signed; mount before json().
+const twilioForm = express.urlencoded({ extended: false });
+const twHook = fn => (req, res, next) => { if (!twilio.verify(req, req.body)) return res.status(403).end(); fn(req, res).catch(next); };
+app.post('/api/twilio/bridge/:id', twilioForm, twHook(async (req, res) => {
+  const { rows } = await q('SELECT to_number FROM calls WHERE id=$1', [req.params.id]);
+  if (!rows[0]) return res.status(404).end();
+  res.type('text/xml').send(twilio.bridgeTwiml(rows[0].to_number));
+}));
+app.post('/api/twilio/status/:id', twilioForm, twHook(async (req, res) => { await twilio.callStatus(req.params.id, req.body); res.end(); }));
+app.post('/api/twilio/sms-inbound', twilioForm, twHook(async (req, res) => { await twilio.inboundSms(req.body); res.type('text/xml').send('<?xml version="1.0" encoding="UTF-8"?><Response></Response>'); }));
+app.post('/api/twilio/sms-status', twilioForm, twHook(async (req, res) => { await twilio.smsStatus(req.body); res.end(); }));
+
 app.use(express.json({ limit: '20mb' }));
 app.use(session({
   store: new PgSession({ pool, createTableIfMissing: true }),
@@ -71,7 +84,7 @@ const str = v => (v == null ? '' : String(v)).trim();
 const num = v => { const n = Number(v); return Number.isFinite(n) && n >= 0 ? n : 0; };
 const intOrNull = v => { const n = Number(v); return v !== '' && v != null && Number.isInteger(n) ? n : null; };
 const dateOrNull = v => { const s = str(v); return /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : null; };
-const publicUser = u => ({ id: u.id, email: u.email, name: u.name, role: u.role, active: u.active, createdAt: u.created_at, bookingUrl: u.booking_url || '', calendarSync: u.calendar_sync !== false });
+const publicUser = u => ({ id: u.id, email: u.email, name: u.name, role: u.role, active: u.active, createdAt: u.created_at, bookingUrl: u.booking_url || '', calendarSync: u.calendar_sync !== false, phone: u.phone || '' });
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 const contactOut = r => ({
@@ -176,7 +189,8 @@ app.post('/api/auth/logout', (req, res) => { req.session.destroy(() => res.json(
 
 app.put('/api/me', requireAuth, wrap(async (req, res) => {
   const url = str(req.body.bookingUrl); if (url && !/^https?:\/\//i.test(url)) return res.status(400).json({ error: 'Booking link must start with http(s)://' });
-  const { rows } = await q('UPDATE users SET booking_url=$2, calendar_sync=$3 WHERE id=$1 RETURNING *', [req.session.user.id, url, req.body.calendarSync !== false]);
+  const phone = str(req.body.phone); if (phone && !twilio.e164(phone)) return res.status(400).json({ error: 'Mobile number must be a valid phone number, e.g. (954) 555-0123' });
+  const { rows } = await q('UPDATE users SET booking_url=$2, calendar_sync=$3, phone=$4 WHERE id=$1 RETURNING *', [req.session.user.id, url, req.body.calendarSync !== false, phone]);
   req.session.user = publicUser(rows[0]);
   res.json(req.session.user);
 }));
@@ -1196,6 +1210,21 @@ app.post('/api/deals/:id/launchpad', requireAuth, wrap(async (req, res) => {
   res.json(r);
 }));
 
+/* ---------- Twilio: click-to-call and SMS ---------- */
+async function contactForComms(id) { const { rows } = await q('SELECT * FROM contacts WHERE id=$1', [id]); if (!rows[0]) throw Object.assign(new Error('Contact not found'), { status: 404, expose: true }); return rows[0]; }
+app.get('/api/twilio/status', requireAuth, wrap(async (req, res) => res.json(twilio.status())));
+app.post('/api/contacts/:id/call', requireAuth, wrap(async (req, res) => {
+  const c = await contactForComms(req.params.id);
+  const u = (await q('SELECT * FROM users WHERE id=$1', [req.session.user.id])).rows[0];
+  res.json(await twilio.placeCall({ user: u, contact: c, dealId: req.body.dealId || null }));
+}));
+app.post('/api/contacts/:id/sms', requireAuth, wrap(async (req, res) => {
+  const c = await contactForComms(req.params.id);
+  const u = (await q('SELECT * FROM users WHERE id=$1', [req.session.user.id])).rows[0];
+  res.json(await twilio.sendSms({ user: u, contact: c, body: req.body.body, dealId: req.body.dealId || null }));
+}));
+app.get('/api/contacts/:id/texts', requireAuth, wrap(async (req, res) => res.json(await twilio.thread(req.params.id))));
+
 app.get('/api/docusign/status', requireAuth, wrap(async (req, res) => {
   res.json(await docusign.status());
 }));
@@ -1294,7 +1323,7 @@ app.put('/api/users/:id', requireAdmin, wrap(async (req, res) => {
 
 /* ---------- settings (admin) ---------- */
 app.get('/api/settings', requireAdmin, wrap(async (req, res) => {
-  res.json({ appUrl: APP_URL, email: mailer.describe(), inbound: { configured: engage.imapConfigured(), host: process.env.IMAP_HOST || 'imap.gmail.com', mailbox: process.env.IMAP_USER || process.env.SMTP_USER || null, lastUid: (await q("SELECT value FROM meta WHERE key='imap_last_uid'")).rows[0]?.value || null }, docusign: await docusign.status(), launchpad: await launchpad.status(), webhookUrl: `${APP_URL}/api/docusign/webhook`, calendar: calendar.status(), siteKey: SITE_KEY, trackSnippet: `<script src="${APP_URL}/track.js" async></script>`, identifyUrl: `${APP_URL}/api/public/identify/${SITE_KEY}` });
+  res.json({ appUrl: APP_URL, email: mailer.describe(), inbound: { configured: engage.imapConfigured(), host: process.env.IMAP_HOST || 'imap.gmail.com', mailbox: process.env.IMAP_USER || process.env.SMTP_USER || null, lastUid: (await q("SELECT value FROM meta WHERE key='imap_last_uid'")).rows[0]?.value || null }, docusign: await docusign.status(), launchpad: await launchpad.status(), twilio: twilio.status(), webhookUrl: `${APP_URL}/api/docusign/webhook`, calendar: calendar.status(), siteKey: SITE_KEY, trackSnippet: `<script src="${APP_URL}/track.js" async></script>`, identifyUrl: `${APP_URL}/api/public/identify/${SITE_KEY}` });
 }));
 app.post('/api/settings/test-email', requireAdmin, wrap(async (req, res) => {
   await mailer.send({ to: req.session.user.email, subject: '27 Squared CRM — test email', html: '<p>Email notifications are working.</p>' });
@@ -1376,7 +1405,8 @@ async function waitForDb(maxMs = 5 * 60 * 1000) {
   launchpad.init({ query: q });
   calendar.init({ query: q, logActivity });
   metrics.init({ query: q, pipelineById });
-  mcp.init({ q, authKey, createDeal, moveStage, setLost, logActivity, pipelineById, pipelines: () => PIPES, resolveStage, cleanCustom, cleanLinkedin, ingestContacts, engage, mailer, metrics });
+  twilio.init({ q, logActivity, appUrl: APP_URL, notify: notifyUser });
+  mcp.init({ q, authKey, createDeal, moveStage, setLost, logActivity, pipelineById, pipelines: () => PIPES, resolveStage, cleanCustom, cleanLinkedin, ingestContacts, engage, mailer, metrics, twilio });
   app.listen(PORT, () => console.log(`27 Squared CRM listening on ${PORT} (${APP_URL}) — email: ${mailer.configured() ? 'on' : 'off'}, inbound: ${engage.imapConfigured() ? 'on' : 'off'}, docusign: ${docusign.configured() ? 'on' : 'off'}, calendar: ${calendar.configured() ? 'on' : 'off'}`));
   setInterval(() => dailyDigestTick().catch(e => console.error('Digest tick failed:', e.message)), 60 * 1000);
   setInterval(() => engage.runDueEnrollments().catch(e => console.error('Sequence tick failed:', e.message)), 60 * 1000);

@@ -90,6 +90,7 @@ Templates must have named signer roles (e.g. "Client"); the first signer role is
 | `SEQ_SEND_HOUR` | no | hour (in `DIGEST_TZ`) sequence steps go out, default 9 |
 | `GOOGLE_SA_JSON_B64`, `CALENDAR_POLL_MINUTES` | no | Google Calendar sync |
 | `DS_INTEGRATION_KEY`, `DS_USER_ID`, `DS_ACCOUNT_ID`, `DS_PRIVATE_KEY_B64`, `DS_ENV`, `DS_WEBHOOK_SECRET` | no | DocuSign |
+| `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `TWILIO_NUMBER`, `TWILIO_MESSAGING_SERVICE_SID` | no | Click-to-call (rings the user's mobile, bridges to the contact) and two-way SMS logged on the contact. Inbound SMS webhook: `POST /api/twilio/sms-inbound`. |
 
 ## Roles
 
@@ -107,6 +108,7 @@ Sidebar → **Export backup (JSON)** dumps contacts, companies and activities. R
 ```
 server.js          API + auth + notifications + static hosting
 lib/docusign.js    DocuSign JWT auth, templates, envelopes, Connect webhook verification
+lib/twilio.js      Twilio click-to-call, SMS send/receive, signed webhooks
 lib/mail.js        SMTP transport
 lib/engage.js      tracked email, merge tags, sequence scheduler, IMAP reply capture
 lib/catalog.js     rate-card seed + tiered pricing
