@@ -425,3 +425,17 @@ CREATE TABLE IF NOT EXISTS texts (
 );
 CREATE INDEX IF NOT EXISTS texts_contact_idx ON texts(contact_id, created_at);
 CREATE INDEX IF NOT EXISTS calls_contact_idx ON calls(contact_id, created_at);
+
+-- ===== New Leads screen: one dated row per website form submission or newly identified visitor =====
+CREATE TABLE IF NOT EXISTS leads (
+  id           SERIAL PRIMARY KEY,
+  kind         TEXT NOT NULL DEFAULT 'form',      -- form | visitor
+  contact_id   INTEGER REFERENCES contacts(id) ON DELETE CASCADE,
+  source       TEXT DEFAULT '',                   -- in words: "Video landing page (from an email)"
+  is_new       BOOLEAN NOT NULL DEFAULT TRUE,     -- FALSE when the person was already a contact
+  data         JSONB NOT NULL DEFAULT '{}',       -- what they sent: name, email, phone, company, industry, message
+  handled_at   TIMESTAMPTZ,
+  handled_by   INTEGER REFERENCES users(id) ON DELETE SET NULL,
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS leads_created_idx ON leads(created_at DESC);

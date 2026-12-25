@@ -110,6 +110,7 @@ const productOut = r => ({ id: r.id, name: r.name, category: r.category, descrip
 const itemOut = r => ({ id: r.id, dealId: r.deal_id, productId: r.product_id, name: r.name, description: r.description, unit: r.unit, billing: r.billing, qty: Number(r.qty), unitPrice: Number(r.unit_price), months: r.months, amount: Number(r.amount), sort: r.sort });
 const quoteOut = r => ({ id: r.id, dealId: r.deal_id, number: r.number, title: r.title, intro: r.intro, terms: r.terms, items: r.items || [], oneTime: Number(r.one_time), monthly: Number(r.monthly), total: Number(r.total), validUntil: r.valid_until, status: r.status, sentTo: r.sent_to, sentAt: r.sent_at, createdBy: r.created_by, createdAt: r.created_at, hasPdf: !!r.has_pdf });
 const formOut = r => ({ id: r.id, key: r.key, name: r.name, title: r.title, intro: r.intro, button: r.button, thanks: r.thanks, redirectUrl: r.redirect_url, fields: r.fields || [], createDeal: r.create_deal, pipelineId: r.pipeline_id, stage: r.stage, ownerId: r.owner_id, source: r.source, vertical: r.vertical, notify: r.notify, active: r.active, submissions: r.submissions, createdAt: r.created_at });
+const leadOut = r => ({ id: r.id, kind: r.kind, contactId: r.contact_id, source: r.source, isNew: r.is_new, data: r.data || {}, handledAt: r.handled_at, handledBy: r.handled_by, at: r.created_at });
 const workflowOut = r => ({ id: r.id, name: r.name, trigger: r.trigger, conditions: r.conditions || {}, actions: r.actions || [], active: r.active, runs: r.runs, lastRunAt: r.last_run_at, createdAt: r.created_at });
 const meetingOut = r => ({ id: r.id, userId: r.user_id, contactId: r.contact_id, dealId: r.deal_id, title: r.title, startsAt: r.starts_at, endsAt: r.ends_at, link: r.link, status: r.status });
 const dashboardOut = r => ({ id: r.id, name: r.name, widgets: r.widgets || [], range: r.range, emailWeekly: r.email_weekly, emailTo: r.email_to || [], sort: r.sort, createdBy: r.created_by });
@@ -232,6 +233,7 @@ app.get('/api/bootstrap', requireAuth, wrap(async (req, res) => {
     dashboards: (await q('SELECT * FROM dashboards ORDER BY sort, id')).rows.map(dashboardOut),
     widgetTypes: metrics.WIDGETS,
     forms: forms.rows.map(formOut),
+    leads: await listLeads(),
     workflows: wfs.rows.map(workflowOut),
     meetings: meetings.rows.map(meetingOut),
     siteKey: SITE_KEY,
@@ -863,6 +865,45 @@ app.get('/api/forms/:id/submissions', requireAuth, wrap(async (req, res) => {
   res.json(rows.map(r => ({ id: r.id, contactId: r.contact_id, dealId: r.deal_id, data: r.data, pageUrl: r.page_url, at: r.created_at })));
 }));
 
+/* ---------- new leads: dated list of website form submissions and newly identified visitors ---------- */
+const listLeads = async () => (await q('SELECT * FROM leads ORDER BY created_at DESC, id DESC LIMIT 1000')).rows.map(leadOut);
+async function addLead({ kind, contactId, source, isNew, data }) {
+  const keep = {};
+  for (const k of ['name', 'email', 'phone', 'company', 'industry', 'message']) if (str(data[k])) keep[k] = str(data[k]).slice(0, 2000);
+  await q('INSERT INTO leads (kind, contact_id, source, is_new, data) VALUES ($1,$2,$3,$4,$5)', [kind, contactId, str(source).slice(0, 200), !!isNew, JSON.stringify(keep)]);
+}
+// First run only: fill the list from submissions and identified visitors already in the CRM.
+async function backfillLeads() {
+  if ((await q("SELECT 1 FROM meta WHERE key='leads_backfilled'")).rows[0]) return;
+  const db = await pool.connect();
+  try {
+    await db.query('BEGIN');
+    await db.query(`INSERT INTO leads (kind, contact_id, source, is_new, data, created_at)
+    SELECT 'form', s.contact_id, f.name, c.created_at >= s.created_at - interval '1 minute',
+      jsonb_strip_nulls(jsonb_build_object('name', NULLIF(trim(concat_ws(' ', s.data->>'first', s.data->>'last')),''), 'email', s.data->>'email', 'phone', NULLIF(s.data->>'phone',''), 'company', NULLIF(s.data->>'company',''), 'message', NULLIF(s.data->>'message',''))), s.created_at
+    FROM form_submissions s JOIN forms f ON f.id=s.form_id JOIN contacts c ON c.id=s.contact_id`);
+    await db.query(`INSERT INTO leads (kind, contact_id, source, is_new, data, created_at)
+    SELECT CASE WHEN x.src ILIKE '%landing page%' THEN 'form' ELSE 'visitor' END, x.contact_id, x.src, x.is_new,
+      jsonb_strip_nulls(jsonb_build_object('name', NULLIF(trim(concat_ws(' ', x.first_name, x.last_name)),''), 'email', x.email, 'phone', NULLIF(x.phone,''))), x.created_at
+    FROM (SELECT a.contact_id, a.created_at, a.text LIKE 'Identified%' AS is_new, split_part(regexp_replace(a.text, '^(Identified website visitor|Website visit identified) via ', ''), ' — ', 1) AS src, c.first_name, c.last_name, c.email, c.phone
+      FROM activities a JOIN contacts c ON c.id=a.contact_id
+      WHERE a.type='Note' AND (a.text LIKE 'Identified website visitor via %' OR a.text LIKE 'Website visit identified via %')) x
+    WHERE x.is_new OR x.src ILIKE '%landing page%'`);
+    await db.query("INSERT INTO meta (key,value) VALUES ('leads_backfilled','1')");
+    await db.query('COMMIT');
+  } catch (e) { // never block startup: the list simply starts empty and this retries next time
+    await db.query('ROLLBACK').catch(() => {});
+    console.error('Lead backfill failed:', e.message);
+  } finally { db.release(); }
+}
+app.get('/api/leads', requireAuth, wrap(async (req, res) => { res.json(await listLeads()); }));
+app.patch('/api/leads/:id', requireAuth, wrap(async (req, res) => {
+  const done = !!req.body.handled;
+  const { rows } = await q('UPDATE leads SET handled_at=CASE WHEN $2 THEN now() END, handled_by=CASE WHEN $2 THEN $3::int END WHERE id=$1 RETURNING *', [intOrNull(req.params.id), done, req.session.user.id]);
+  if (!rows[0]) return res.status(404).json({ error: 'Lead not found' });
+  res.json(leadOut(rows[0]));
+}));
+
 /* ---------- public: form page, embed, submit, tracking, identify ---------- */
 let SITE_KEY = null;
 async function ensureSiteKey() {
@@ -1002,6 +1043,7 @@ app.post('/api/public/forms/:key/submit', cors, wrap(async (req, res) => {
   const extra = Object.entries({ ...data, ...Object.fromEntries(Object.entries(custom).map(([k, v]) => ['custom.' + k, v])) }).filter(([k]) => !['first', 'last', 'email'].includes(k)).map(([k, v]) => `${k}: ${v}`).join(' · ');
   await q('INSERT INTO form_submissions (form_id, contact_id, deal_id, data, page_url, ip) VALUES ($1,$2,$3,$4,$5,$6)', [f.id, contact.id, deal?.id || null, JSON.stringify({ ...data, custom }), str(b._page).slice(0, 1000), ip]);
   await q('UPDATE forms SET submissions=submissions+1 WHERE id=$1', [f.id]);
+  await addLead({ kind: 'form', contactId: contact.id, source: f.name, isNew: created, data: { ...data, name: `${data.first || ''} ${data.last || ''}` } });
   await logActivity({ contactId: contact.id, dealId: deal?.id || null, type: 'Note', text: `Form submitted: ${f.name}${extra ? ' — ' + extra.slice(0, 400) : ''}` });
   if (f.notify && (f.owner_id || contact.owner_id)) await notifyUser(f.owner_id || contact.owner_id, `${created ? 'New lead' : 'Form submission'}: ${contact.first_name} ${contact.last_name}`.trim(), `<p><b>${esc(f.name)}</b> submitted by ${esc(contact.first_name)} ${esc(contact.last_name)} &lt;${esc(contact.email)}&gt;${data.company ? ` at ${esc(data.company)}` : ''}.</p>${extra ? `<p>${esc(extra)}</p>` : ''}<p><a href="${APP_URL}/#contact/${contact.id}">Open contact</a></p>`, null);
   workflows.run('form_submitted', { contact, deal, form: f }).catch(() => {});
@@ -1016,9 +1058,12 @@ app.post('/api/public/identify/:key', cors, wrap(async (req, res) => {
   const b = req.body || {};
   const email = str(b.email).toLowerCase();
   if (!email || !/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return res.status(400).json({ error: 'email required' });
-  const { contact, created } = await upsertContactFromWeb({ data: { email, first: b.first || b.first_name, last: b.last || b.last_name, phone: b.phone, company: b.company, title: b.title }, source: str(b.source) || 'SmartPiXL', vertical: str(b.vertical), ownerId: intOrNull(b.ownerId), vid: str(b.vid), custom: b.custom });
+  const { contact, created } = await upsertContactFromWeb({ data: { email, first: b.first || b.first_name, last: b.last || b.last_name, phone: b.phone, company: b.company, title: b.title, message: b.message }, source: str(b.source) || 'SmartPiXL', vertical: str(b.vertical), ownerId: intOrNull(b.ownerId), vid: str(b.vid), custom: b.custom });
   if (str(b.url)) { await q('INSERT INTO visits (visitor_id, contact_id, url, title, referrer) VALUES ($1,$2,$3,$4,$5)', [str(b.vid) || `id:${contact.id}`, contact.id, str(b.url).slice(0, 1000), str(b.title).slice(0, 200), str(b.ref).slice(0, 1000)]); }
-  await logActivity({ contactId: contact.id, type: 'Note', text: `${created ? 'Identified website visitor' : 'Website visit identified'} via ${str(b.source) || 'SmartPiXL'}${str(b.url) ? ' — ' + str(b.url).slice(0, 200) : ''}` });
+  await logActivity({ contactId: contact.id, type: 'Note', text: `${created ? 'Identified website visitor' : 'Website visit identified'} via ${str(b.source) || 'SmartPiXL'}${str(b.url) ? ' — ' + str(b.url).slice(0, 200) : ''}${str(b.message) ? ' · Message: ' + str(b.message).slice(0, 400) : ''}` });
+  // A website form always counts as a lead; an identified visitor (SmartPiXL) only the first time.
+  const isForm = b.form === true || /landing page/i.test(str(b.source));
+  if (isForm || created) await addLead({ kind: isForm ? 'form' : 'visitor', contactId: contact.id, source: str(b.source) || 'SmartPiXL', isNew: created, data: { ...b, email, name: `${str(b.first || b.first_name)} ${str(b.last || b.last_name)}` } });
   if (created) { if (contact.owner_id) await notifyUser(contact.owner_id, `Identified visitor: ${email}`, `<p>${esc(str(b.source) || 'SmartPiXL')} identified <b>${esc(email)}</b>${str(b.url) ? ` on ${esc(str(b.url))}` : ''}.</p><p><a href="${APP_URL}/#contact/${contact.id}">Open contact</a></p>`, null); workflows.run('contact_created', { contact }).catch(() => {}); }
   res.json({ ok: true, contactId: contact.id, created });
 }));
@@ -1332,9 +1377,9 @@ app.post('/api/settings/test-email', requireAdmin, wrap(async (req, res) => {
 
 /* ---------- backup ---------- */
 app.get('/api/export', requireAuth, wrap(async (req, res) => {
-  const [contacts, companies, deals, activities, tasks, envelopes, emails, sequences, enrollments, properties, pipelines, products, dealItems, quotes, forms, formSubs, wfs, meetings, visits, dashboards, quotas] = await Promise.all([q('SELECT * FROM contacts'), q('SELECT * FROM companies'), q('SELECT * FROM deals'), q('SELECT * FROM activities'), q('SELECT * FROM tasks'), q('SELECT * FROM envelopes'), q('SELECT * FROM emails'), q('SELECT * FROM sequences'), q('SELECT * FROM enrollments'), q('SELECT * FROM properties'), q('SELECT * FROM pipelines'), q('SELECT * FROM products'), q('SELECT * FROM deal_items'), q('SELECT id, deal_id, number, title, intro, terms, items, one_time, monthly, total, valid_until, status, sent_to, sent_at, created_by, created_at FROM quotes'), q('SELECT * FROM forms'), q('SELECT * FROM form_submissions'), q('SELECT * FROM workflows'), q('SELECT * FROM meetings'), q('SELECT * FROM visits ORDER BY created_at DESC LIMIT 20000'), q('SELECT * FROM dashboards'), q('SELECT * FROM quotas')]);
+  const [contacts, companies, deals, activities, tasks, envelopes, emails, sequences, enrollments, properties, pipelines, products, dealItems, quotes, forms, formSubs, wfs, meetings, visits, dashboards, quotas, leads] = await Promise.all([q('SELECT * FROM contacts'), q('SELECT * FROM companies'), q('SELECT * FROM deals'), q('SELECT * FROM activities'), q('SELECT * FROM tasks'), q('SELECT * FROM envelopes'), q('SELECT * FROM emails'), q('SELECT * FROM sequences'), q('SELECT * FROM enrollments'), q('SELECT * FROM properties'), q('SELECT * FROM pipelines'), q('SELECT * FROM products'), q('SELECT * FROM deal_items'), q('SELECT id, deal_id, number, title, intro, terms, items, one_time, monthly, total, valid_until, status, sent_to, sent_at, created_by, created_at FROM quotes'), q('SELECT * FROM forms'), q('SELECT * FROM form_submissions'), q('SELECT * FROM workflows'), q('SELECT * FROM meetings'), q('SELECT * FROM visits ORDER BY created_at DESC LIMIT 20000'), q('SELECT * FROM dashboards'), q('SELECT * FROM quotas'), q('SELECT * FROM leads')]);
   res.setHeader('Content-Disposition', `attachment; filename="27sq-crm-${new Date().toISOString().slice(0, 10)}.json"`);
-  res.json({ exportedAt: new Date(), contacts: contacts.rows, companies: companies.rows, deals: deals.rows, activities: activities.rows, tasks: tasks.rows, envelopes: envelopes.rows, emails: emails.rows, sequences: sequences.rows, enrollments: enrollments.rows, properties: properties.rows, pipelines: pipelines.rows, products: products.rows, dealItems: dealItems.rows, quotes: quotes.rows, forms: forms.rows, formSubmissions: formSubs.rows, workflows: wfs.rows, meetings: meetings.rows, visits: visits.rows, dashboards: dashboards.rows, quotas: quotas.rows });
+  res.json({ exportedAt: new Date(), contacts: contacts.rows, companies: companies.rows, deals: deals.rows, activities: activities.rows, tasks: tasks.rows, envelopes: envelopes.rows, emails: emails.rows, sequences: sequences.rows, enrollments: enrollments.rows, properties: properties.rows, pipelines: pipelines.rows, products: products.rows, dealItems: dealItems.rows, quotes: quotes.rows, forms: forms.rows, formSubmissions: formSubs.rows, workflows: wfs.rows, meetings: meetings.rows, visits: visits.rows, dashboards: dashboards.rows, quotas: quotas.rows, leads: leads.rows });
 }));
 
 /* ---------- daily task digest (8:00 America/New_York) ---------- */
@@ -1400,6 +1445,7 @@ async function waitForDb(maxMs = 5 * 60 * 1000) {
   await loadPipelines();
   const seeded = await catalog.seedIfEmpty(q); if (seeded) console.log(`Seeded ${seeded} rate-card products`);
   await ensureSiteKey();
+  await backfillLeads();
   engage.init({ query: q, appUrl: APP_URL });
   workflows.init({ query: q, appUrl: APP_URL, notifyUser, logActivity, pipelineById });
   launchpad.init({ query: q });

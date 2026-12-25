@@ -268,6 +268,10 @@ tr.rowlink:hover td{background:var(--panel)}
   .grid2{grid-template-columns:1fr}
   .bar,.fstep{grid-template-columns:110px 1fr 56px}
   .kv{grid-template-columns:100px 1fr}
+  .leads thead{display:none}
+  .leads tr{display:block;padding:12px 0;border-bottom:1px solid var(--line)}
+  .leads td{display:block;border:0;padding:3px 4px;max-width:none!important}
+  .leads td:empty{display:none}
 }
 </style>
 </head>
@@ -298,6 +302,7 @@ let view = 'pipeline';
 let search = '';
 let mineOnly = false;
 let taskFilter = 'mine';
+let leadShow = 'new', leadRange = 'all';
 
 const today = () => { const d=new Date(); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`; };
 const fmtMoney = n => '$' + (Number(n)||0).toLocaleString('en-US',{maximumFractionDigits:0});
@@ -361,7 +366,7 @@ async function api(path, opts={}){
 }
 async function refresh(){
   const d = await api('/api/bootstrap');
-  me = d.user; db = { contacts:d.contacts, companies:d.companies, deals:d.deals, tasks:d.tasks, envelopes:d.envelopes, users:d.users, sequences:d.sequences||[], enrollments:d.enrollments||[], properties:d.properties||[], pipelines:d.pipelines||[], products:d.products||[], forms:d.forms||[], workflows:d.workflows||[], meetings:d.meetings||[], dashboards:d.dashboards||[] }; SITE_KEY=d.siteKey||''; WIDGET_TYPES=d.widgetTypes||{};
+  me = d.user; db = { contacts:d.contacts, companies:d.companies, deals:d.deals, tasks:d.tasks, envelopes:d.envelopes, users:d.users, sequences:d.sequences||[], enrollments:d.enrollments||[], properties:d.properties||[], pipelines:d.pipelines||[], products:d.products||[], forms:d.forms||[], leads:d.leads||[], workflows:d.workflows||[], meetings:d.meetings||[], dashboards:d.dashboards||[] }; SITE_KEY=d.siteKey||''; WIDGET_TYPES=d.widgetTypes||{};
   if(!curDash || !byId(db.dashboards,curDash)) curDash = (db.dashboards[0]||{}).id;
   if(!curPipeline || !byId(db.pipelines,curPipeline)) curPipeline = (db.pipelines.find(p=>p.isDefault)||db.pipelines[0]||{}).id;
   STAGES = d.stages; SIGN_STAGES = d.signStages; integrations = d.integrations; MERGE_TAGS = d.mergeTags||[];
@@ -414,7 +419,7 @@ function routeFromHash(){
   const h = location.hash.replace(/^#/,'');
   if(!h) return;
   const [kind, id] = h.split('/');
-  if(['pipeline','contacts','companies','tasks','sequences','forms','workflows','analytics','forecast','team','settings'].includes(kind)){ view=kind; render(); }
+  if(['pipeline','leads','contacts','companies','tasks','sequences','forms','workflows','analytics','forecast','team','settings'].includes(kind)){ view=kind; render(); }
   else if(kind==='deal' && id){ view='pipeline'; render(); openDetail('deal', id); }
   else if(kind==='contact' && id){ view='contacts'; render(); openDetail('contact', id); }
   history.replaceState(null,'',location.pathname);
@@ -428,6 +433,7 @@ function render(){
     root.innerHTML = `<div class="app"><aside class="rail">${brandHtml}
       <nav class="nav" id="nav">
         <button data-view="pipeline">Pipeline <span class="n" id="n-pipe"></span></button>
+        <button data-view="leads">New Leads <span class="n" id="n-leads"></span></button>
         <button data-view="contacts">Contacts <span class="n" id="n-contacts"></span></button>
         <button data-view="companies">Companies <span class="n" id="n-companies"></span></button>
         <button data-view="tasks">Tasks <span class="n" id="n-tasks"></span></button>
@@ -458,6 +464,7 @@ function render(){
   [...document.querySelectorAll('#tabbar button')].forEach(x=>x.toggleAttribute('aria-current', x.dataset.view===view || (x.dataset.view==='more' && !['pipeline','contacts','tasks','analytics'].includes(view))));
   document.getElementById('who').textContent = me.name;
   document.getElementById('n-pipe').textContent = db.deals.filter(dealOpen).length;
+  const nl = db.leads.filter(l=>!l.handledAt).length, nle = document.getElementById('n-leads'); nle.textContent = nl; nle.classList.toggle('due', nl>0);
   document.getElementById('n-contacts').textContent = db.contacts.length;
   document.getElementById('n-companies').textContent = db.companies.length;
   const due = db.tasks.filter(t=>!t.done && String(t.assigneeId)===String(me.id) && t.dueAt && t.dueAt<=today()).length;
@@ -469,7 +476,7 @@ function render(){
   document.getElementById('n-wf').textContent = db.workflows.filter(w=>w.active).length;
 
   const m = document.getElementById('main');
-  m.innerHTML = ({pipeline:renderPipeline, contacts:renderContacts, companies:renderCompanies, tasks:renderTasks, sequences:renderSequences, forms:renderForms, workflows:renderWorkflows, analytics:renderDashboards, forecast:renderForecast, team:renderTeam, settings:renderSettings})[view]();
+  m.innerHTML = ({pipeline:renderPipeline, leads:renderLeads, contacts:renderContacts, companies:renderCompanies, tasks:renderTasks, sequences:renderSequences, forms:renderForms, workflows:renderWorkflows, analytics:renderDashboards, forecast:renderForecast, team:renderTeam, settings:renderSettings})[view]();
   bindMain();
 }
 
@@ -518,6 +525,32 @@ function contactStatus(c){
   if(ds.some(isWon)) return `<span class="tag won">Won</span>`;
   return `<span class="tag lost">Lost</span>`;
 }
+
+/* ---------- new leads ---------- */
+const LEAD_RANGES = [['today','Today'],['7','7 days'],['30','30 days'],['all','All time']];
+function renderLeads(){
+  const q = search.toLowerCase();
+  const from = leadRange==='all' ? 0 : new Date(today()+'T00:00:00').getTime() - (leadRange==='today'?0:(Number(leadRange)-1)*864e5);
+  const inRange = db.leads.filter(l=>new Date(l.at).getTime()>=from);
+  const rows = inRange.filter(l=>(leadShow==='all'||!l.handledAt) && (!q || [...Object.values(l.data),l.source,contactName(l.contactId)].join(' ').toLowerCase().includes(q)));
+  const time = iso => new Date(iso).toLocaleTimeString('en-US',{hour:'numeric',minute:'2-digit'});
+  const day = iso => new Date(iso).toLocaleDateString('en-US',{weekday:'short',month:'short',day:'numeric',year:'numeric'});
+  return `<div class="top"><h1>New Leads</h1><div class="actions">
+      <input class="search" id="search" placeholder="Search leads" value="${esc(search)}">
+      <div class="seg">${LEAD_RANGES.map(([k,t])=>`<button aria-pressed="${leadRange===k}" data-lrange="${k}">${t}</button>`).join('')}</div>
+      <div class="seg"><button aria-pressed="${leadShow==='new'}" data-lshow="new">New (${inRange.filter(l=>!l.handledAt).length})</button><button aria-pressed="${leadShow==='all'}" data-lshow="all">All (${inRange.length})</button></div></div></div>
+  ${rows.length ? `<table class="leads"><thead><tr><th>Received</th><th>Lead</th><th>Came from</th><th>Message</th><th>Owner</th><th>Status</th></tr></thead><tbody>
+    ${rows.map(l=>{ const d=l.data, c=byId(db.contacts,l.contactId); return `<tr class="rowlink" data-open="contact" data-id="${l.contactId}">
+      <td style="white-space:nowrap"><strong>${day(l.at)}</strong><div class="muted" style="font-size:13px">${time(l.at)}</div></td>
+      <td><strong>${esc(d.name||(c&&(c.first||c.last)?fullName(c):'')||d.email)}</strong>${l.isNew?'':' <span class="tag">Already a contact</span>'}<div class="muted" style="font-size:13px">${[d.company,d.email,d.phone].filter(Boolean).map(esc).join(' · ')}</div></td>
+      <td>${esc(l.source)}<div class="muted" style="font-size:13px">${l.kind==='form'?'Filled out a form':'Identified visitor'}</div></td>
+      <td style="max-width:320px;overflow-wrap:anywhere">${esc(d.message||'')}${d.industry?`<div class="muted" style="font-size:13px">Industry: ${esc(d.industry)}</div>`:''}</td>
+      <td>${esc(userName(c&&c.ownerId)||'Unassigned')}</td>
+      <td style="white-space:nowrap">${l.handledAt?`<button class="btn sm ghost" data-lead-done="${l.id}" title="Move back to new">✓ Done</button><div class="muted" style="font-size:12px">${esc(userName(l.handledBy))} ${fmtDate(l.handledAt)}</div>`:`<button class="btn sm" data-lead-done="${l.id}">Mark done</button>`}</td></tr>`; }).join('')}
+  </tbody></table>` : `<div class="bigempty"><p>${q?'Nothing matches that search.':db.leads.length&&leadShow==='new'?'All caught up. No new leads waiting.':'No leads here yet. Website form submissions show up in this list as they arrive.'}</p></div>`}`;
+}
+// Keep the list current while it is on screen.
+setInterval(async ()=>{ if(!me || view!=='leads' || document.visibilityState!=='visible') return; try{ const fresh=await api('/api/leads'); if(JSON.stringify(fresh)===JSON.stringify(db.leads)) return; if(fresh.some(l=>!byId(db.contacts,l.contactId))) await refresh(); else { db.leads=fresh; const s=document.activeElement&&document.activeElement.id==='search'; if(!s) render(); } }catch(e){} }, 30000);
 
 /* ---------- contacts ---------- */
 function renderContacts(){
@@ -801,7 +834,7 @@ function openWorkflowEditor(id){
 
 /* ---------- mobile "More" sheet ---------- */
 function openMore(){
-  const items = [['companies','Companies'],['sequences','Sequences'],['forms','Forms'],['workflows','Workflows'],['forecast','Forecast'],...(me.role==='admin'?[['team','Team'],['settings','Settings']]:[])];
+  const items = [['leads',`New Leads${db.leads.some(l=>!l.handledAt)?` (${db.leads.filter(l=>!l.handledAt).length})`:''}`],['companies','Companies'],['sequences','Sequences'],['forms','Forms'],['workflows','Workflows'],['forecast','Forecast'],...(me.role==='admin'?[['team','Team'],['settings','Settings']]:[])];
   openDrawer(`${dhead('More', esc(me.name))}
     <div class="nav" style="gap:4px">${items.map(([v,l])=>`<button data-mv="${v}" ${view===v?'aria-current="page"':''} style="font-size:16px;padding:12px 10px">${l}</button>`).join('')}</div>
     <div class="section"><div class="nav" style="gap:4px"><button id="m-profile" style="padding:12px 10px">My profile</button><button id="m-pw" style="padding:12px 10px">Change password</button><button id="m-export" style="padding:12px 10px">Export backup</button><button id="m-logout" style="padding:12px 10px;color:var(--lost)">Sign out</button></div></div>
@@ -1103,6 +1136,9 @@ function bindMain(){
   const dd = m.querySelector('#dash-del'); if(dd) dd.onclick = async ()=>{ const dash=byId(db.dashboards,curDash); if(!confirm(`Delete "${dash.name}"?`)) return; await tryApi(()=>api(`/api/dashboards/${dash.id}`,{method:'DELETE'})); curDash=null; dashEdit=false; await refresh(); };
   m.querySelectorAll('[data-fcm]').forEach(b=>b.onclick=()=>{ fcMonths=Number(b.dataset.fcm); render(); });
   const fq = m.querySelector('#fc-quotas'); if(fq) fq.onclick = openQuotas;
+  m.querySelectorAll('[data-lshow]').forEach(b=>b.onclick=()=>{ leadShow=b.dataset.lshow; render(); });
+  m.querySelectorAll('[data-lrange]').forEach(b=>b.onclick=()=>{ leadRange=b.dataset.lrange; render(); });
+  m.querySelectorAll('[data-lead-done]').forEach(b=>b.onclick=async e=>{ e.stopPropagation(); const l=byId(db.leads,b.dataset.leadDone); const r=await tryApi(()=>api(`/api/leads/${l.id}`,{method:'PATCH',body:{handled:!l.handledAt}})); Object.assign(l,r); render(); toast(l.handledAt?'Marked done':'Moved back to new'); });
   m.querySelectorAll('[data-tf]').forEach(b=>b.onclick=()=>{ taskFilter=b.dataset.tf; render(); });
   m.querySelectorAll('[data-import]').forEach(b=>b.onclick=()=>openImport(b.dataset.import));
   bindTaskRows(m);
