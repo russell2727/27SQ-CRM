@@ -18,6 +18,7 @@ const launchpad = require('./lib/launchpad');
 const twilio = require('./lib/twilio');
 const calendar = require('./lib/calendar');
 const metrics = require('./lib/metrics');
+const traffic = require('./lib/traffic');
 const mcp = require('./lib/mcp');
 
 const PORT = process.env.PORT || 3000;
@@ -902,6 +903,13 @@ app.patch('/api/leads/:id', requireAuth, wrap(async (req, res) => {
   const { rows } = await q('UPDATE leads SET handled_at=CASE WHEN $2 THEN now() END, handled_by=CASE WHEN $2 THEN $3::int END WHERE id=$1 RETURNING *', [intOrNull(req.params.id), done, req.session.user.id]);
   if (!rows[0]) return res.status(404).json({ error: 'Lead not found' });
   res.json(leadOut(rows[0]));
+}));
+
+/* ---------- traffic sources ---------- */
+app.get('/api/traffic', requireAuth, wrap(async (req, res) => {
+  const since = new Date(str(req.query.since) || 0);
+  if (Number.isNaN(since.getTime())) return res.status(400).json({ error: 'Bad date' });
+  res.json(await traffic.report(q, since));
 }));
 
 /* ---------- public: form page, embed, submit, tracking, identify ---------- */
