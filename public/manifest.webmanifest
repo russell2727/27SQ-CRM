@@ -2,6 +2,7 @@
   "name": "27 Squared CRM",
   "short_name": "27SQ CRM",
   "description": "Contacts, pipeline, tasks and proposals for 27 Squared Marketing",
+  "id": "/?source=pwa",
   "start_url": "/?source=pwa",
   "scope": "/",
   "display": "standalone",
@@ -14,6 +15,7 @@
     { "src": "/icons/icon-1024.png", "sizes": "1024x1024", "type": "image/png", "purpose": "any maskable" }
   ],
   "shortcuts": [
+    { "name": "New Leads", "url": "/#leads", "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }] },
     { "name": "Pipeline", "url": "/#pipeline", "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }] },
     { "name": "Tasks", "url": "/#tasks", "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }] },
     { "name": "Contacts", "url": "/#contacts", "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }] }

@@ -19,6 +19,7 @@ const twilio = require('./lib/twilio');
 const calendar = require('./lib/calendar');
 const metrics = require('./lib/metrics');
 const traffic = require('./lib/traffic');
+const push = require('./lib/push');
 const mcp = require('./lib/mcp');
 
 const PORT = process.env.PORT || 3000;
@@ -73,6 +74,7 @@ app.use(session({
   secret: process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex'),
   name: 'crm.sid',
   resave: false,
+  rolling: true, // the 14 days count from the last use, so the phone app stays signed in while it is used
   saveUninitialized: false,
   cookie: { httpOnly: true, sameSite: 'lax', secure: IS_PROD, maxAge: 1000 * 60 * 60 * 24 * 14 },
 }));
@@ -872,6 +874,11 @@ async function addLead({ kind, contactId, source, isNew, data }) {
   const keep = {};
   for (const k of ['name', 'email', 'phone', 'company', 'industry', 'message']) if (str(data[k])) keep[k] = str(data[k]).slice(0, 2000);
   await q('INSERT INTO leads (kind, contact_id, source, is_new, data) VALUES ($1,$2,$3,$4,$5)', [kind, contactId, str(source).slice(0, 200), !!isNew, JSON.stringify(keep)]);
+  if (kind === 'form') leadAlert(keep, str(source)).catch(e => console.error('Lead alert failed:', e.message));
+}
+async function leadAlert(d, source) {
+  const badge = (await q('SELECT count(*)::int AS n FROM leads WHERE handled_at IS NULL')).rows[0].n;
+  await push.send({ title: `New lead: ${(d.name || d.email || 'Website visitor').slice(0, 80)}`, body: [[d.company, source].filter(Boolean).join(' · '), d.message].filter(Boolean).join('\n').slice(0, 240), url: '/#leads', badge });
 }
 // First run only: fill the list from submissions and identified visitors already in the CRM.
 async function backfillLeads() {
@@ -897,6 +904,17 @@ async function backfillLeads() {
     console.error('Lead backfill failed:', e.message);
   } finally { db.release(); }
 }
+/* ---------- phone alerts ---------- */
+app.get('/api/push/key', requireAuth, (req, res) => res.json({ key: push.publicKey() }));
+app.post('/api/push/subscribe', requireAuth, wrap(async (req, res) => {
+  if (!await push.subscribe(req.session.user.id, req.body)) return res.status(400).json({ error: 'This phone could not be set up for alerts' });
+  res.json({ ok: true });
+}));
+app.post('/api/push/unsubscribe', requireAuth, wrap(async (req, res) => { await push.unsubscribe(req.session.user.id, req.body.endpoint); res.json({ ok: true }); }));
+app.post('/api/push/test', requireAuth, wrap(async (req, res) => {
+  res.json({ sent: await push.send({ title: 'Alerts are on', body: 'New website leads will show up here.', url: '/#leads' }, req.session.user.id) });
+}));
+
 app.get('/api/leads', requireAuth, wrap(async (req, res) => { res.json(await listLeads()); }));
 app.patch('/api/leads/:id', requireAuth, wrap(async (req, res) => {
   const done = !!req.body.handled;
@@ -1428,6 +1446,7 @@ async function dailyDigestTick() {
 /* ---------- static + errors ---------- */
 app.get('/manifest.webmanifest', (req, res) => { res.type('application/manifest+json'); res.sendFile(path.join(__dirname, 'public', 'manifest.webmanifest')); });
 app.get('/sw.js', (req, res) => { res.set('Cache-Control', 'no-cache'); res.type('application/javascript'); res.sendFile(path.join(__dirname, 'public', 'sw.js')); });
+app.get('/app', (req, res) => res.sendFile(path.join(__dirname, 'public', 'app.html')));
 app.use(express.static(path.join(__dirname, 'public'), { index: false }));
 app.get('*', (req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
 app.use((err, req, res, next) => { if (!err.expose) console.error(err); res.status(err.status || 500).json({ error: err.expose ? err.message : (err.publicMessage || 'Something went wrong on the server') }); });
@@ -1454,6 +1473,7 @@ async function waitForDb(maxMs = 5 * 60 * 1000) {
   const seeded = await catalog.seedIfEmpty(q); if (seeded) console.log(`Seeded ${seeded} rate-card products`);
   await ensureSiteKey();
   await backfillLeads();
+  await push.init({ q, appUrl: APP_URL });
   engage.init({ query: q, appUrl: APP_URL });
   workflows.init({ query: q, appUrl: APP_URL, notifyUser, logActivity, pipelineById });
   launchpad.init({ query: q });
