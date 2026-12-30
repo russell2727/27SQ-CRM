@@ -78,6 +78,7 @@ label.inline{display:flex;align-items:center;font-size:14px;color:var(--ink);cur
 .grid2{display:grid;grid-template-columns:1fr 1fr;gap:0 14px}
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .seg{display:inline-flex;border:1px solid var(--line);border-radius:6px;overflow:hidden}
+.cats{overflow-x:auto;margin-bottom:14px}.cats .seg button{white-space:nowrap}
 .seg button{all:unset;cursor:pointer;padding:6px 12px;font-size:13px}
 .seg button[aria-pressed="true"]{background:var(--black);color:#fff}
 @media (prefers-color-scheme:dark){.seg button[aria-pressed="true"]{background:#fff;color:#000}}
@@ -309,7 +310,7 @@ tr.rowlink:hover td{background:var(--panel)}
 let STAGES = ['New lead','Contacted','Qualified','Proposal sent','Closed won'];
 let SIGN_STAGES = ['Proposal sent','Closed won'];
 let curPipeline = null;
-const VERTICALS = ['Debt consolidation','Personal lending','Mortgage','Automotive','Powersports','RV / Marine','eCommerce','Other'];
+const VERTICALS = ['Debt consolidation','Personal lending','Mortgage','Automotive Dealerships','Powersports','RV / Marine','eCommerce','Other'];
 const SOURCES = ['Website','Referral','Outbound','Partner','Event','Inbound email','Import','Other'];
 const SIZES = ['1–10','11–50','51–200','201–500','501–1,000','1,000+'];
 const ACT_TYPES = ['Note','Call','Email','Meeting','Proposal'];
@@ -607,31 +608,41 @@ async function loadTraffic(){
   </tbody></table></div>`;
 }
 
+/* ---------- category tabs (Contacts and Companies) ---------- */
+let catFilter = '';
+const inCat = x => !catFilter || (catFilter==='none' ? !x.vertical : x.vertical===catFilter);
+function catTabs(list){
+  const n = new Map(); list.forEach(x=>n.set(x.vertical||'none',(n.get(x.vertical||'none')||0)+1));
+  const keys = [...new Set(['Mortgage','Automotive Dealerships',...VERTICALS,...n.keys()])].filter(k=>k!=='none' && (n.has(k) || k==='Mortgage' || k==='Automotive Dealerships' || k===catFilter));
+  if(n.has('none') || catFilter==='none') keys.push('none');
+  return `<div class="cats"><div class="seg" aria-label="Category"><button data-cat="" aria-pressed="${!catFilter}">All (${list.length})</button>${keys.map(k=>`<button data-cat="${esc(k)}" aria-pressed="${catFilter===k}">${k==='none'?'No category':esc(k)} (${n.get(k)||0})</button>`).join('')}</div></div>`;
+}
+
 /* ---------- contacts ---------- */
 function renderContacts(){
   const q = search.toLowerCase();
-  const rows = db.contacts.filter(c=>!q || [fullName(c),c.email,c.title,companyName(c.companyId),c.vertical,userName(c.ownerId)].join(' ').toLowerCase().includes(q));
+  const rows = db.contacts.filter(c=>inCat(c) && (!q || [fullName(c),c.email,c.title,companyName(c.companyId),c.vertical,userName(c.ownerId)].join(' ').toLowerCase().includes(q)));
   return `<div class="top"><h1>Contacts</h1><div class="actions"><input class="search" id="search" placeholder="Search name, email, company" value="${esc(search)}"><button class="btn" data-import="contacts">Import CSV</button><button class="btn primary" data-new="contact">Add contact</button></div></div>
-  ${db.contacts.length ? `<table class="list"><thead><tr><th>Name</th><th>Company</th><th>Deals</th><th>Owner</th><th>Vertical</th><th>Last touch</th></tr></thead><tbody>
+  ${db.contacts.length ? `${catTabs(db.contacts)}<table class="list"><thead><tr><th>Name</th><th>Company</th><th>Deals</th><th>Owner</th><th>Vertical</th><th>Last touch</th></tr></thead><tbody>
     ${rows.map(c=>`<tr class="rowlink" data-open="contact" data-id="${c.id}">
       <td><strong>${esc(fullName(c))}</strong><div class="muted" style="font-size:13px">${esc(c.title||'')}${c.title&&c.email?' · ':''}${esc(c.email||'')}</div></td>
       <td>${esc(companyName(c.companyId))}</td><td>${contactStatus(c)}${enrollmentsOf(c.id).some(e=>e.status==='active')?' <span class="tag m">In sequence</span>':''}</td><td>${esc(userName(c.ownerId))}</td><td>${esc(c.vertical||'')}</td>
-      <td class="muted">${c.lastRepliedAt?`Replied ${fmtDate(c.lastRepliedAt)}`:c.lastEmailedAt?`Emailed ${fmtDate(c.lastEmailedAt)}`:fmtDate(c.createdAt)}</td></tr>`).join('') || `<tr><td colspan="6" class="empty">Nothing matches that search</td></tr>`}
+      <td class="muted">${c.lastRepliedAt?`Replied ${fmtDate(c.lastRepliedAt)}`:c.lastEmailedAt?`Emailed ${fmtDate(c.lastEmailedAt)}`:fmtDate(c.createdAt)}</td></tr>`).join('') || `<tr><td colspan="6" class="empty">${search?'Nothing matches that search':'Nothing in this category yet'}</td></tr>`}
   </tbody></table>` : `<div class="bigempty"><p>No contacts yet.</p><div class="row" style="justify-content:center"><button class="btn primary" data-new="contact">Add contact</button><button class="btn" data-import="contacts">Import CSV</button></div></div>`}`;
 }
 
 /* ---------- companies ---------- */
 function renderCompanies(){
   const q = search.toLowerCase();
-  const rows = db.companies.filter(co=>!q || [co.name,co.domain,co.vertical].join(' ').toLowerCase().includes(q)).sort((a,b)=>a.name.localeCompare(b.name));
+  const rows = db.companies.filter(co=>inCat(co) && (!q || [co.name,co.domain,co.vertical].join(' ').toLowerCase().includes(q))).sort((a,b)=>a.name.localeCompare(b.name));
   return `<div class="top"><h1>Companies</h1><div class="actions"><input class="search" id="search" placeholder="Search companies" value="${esc(search)}"><button class="btn" data-import="companies">Import CSV</button><button class="btn primary" data-new="company">Add company</button></div></div>
-  ${db.companies.length ? `<table class="list co"><thead><tr><th>Company</th><th>Vertical</th><th>Size</th><th>Contacts</th><th>Open pipeline</th><th>Won</th></tr></thead><tbody>
+  ${db.companies.length ? `${catTabs(db.companies)}<table class="list co"><thead><tr><th>Company</th><th>Vertical</th><th>Size</th><th>Contacts</th><th>Open pipeline</th><th>Won</th></tr></thead><tbody>
     ${rows.map(co=>{
       const cs = db.contacts.filter(c=>String(c.companyId)===String(co.id)), ds = dealsOf.company(co.id);
       const open = sum(ds.filter(dealOpen)), won = sum(ds.filter(isWon));
       return `<tr class="rowlink" data-open="company" data-id="${co.id}">
         <td><strong>${esc(co.name)}</strong><div class="muted" style="font-size:13px">${esc(co.domain||'')}</div></td>
-        <td>${esc(co.vertical||'')}</td><td>${esc(co.size||'')}</td><td>${cs.length}</td><td>${open?fmtMoney(open):''}</td><td>${won?fmtMoney(won):''}</td></tr>`;}).join('') || `<tr><td colspan="6" class="empty">Nothing matches that search</td></tr>`}
+        <td>${esc(co.vertical||'')}</td><td>${esc(co.size||'')}</td><td>${cs.length}</td><td>${open?fmtMoney(open):''}</td><td>${won?fmtMoney(won):''}</td></tr>`;}).join('') || `<tr><td colspan="6" class="empty">${search?'Nothing matches that search':'Nothing in this category yet'}</td></tr>`}
   </tbody></table>` : `<div class="bigempty"><p>No companies yet. Companies group your contacts and roll up deal value.</p><div class="row" style="justify-content:center"><button class="btn primary" data-new="company">Add company</button><button class="btn" data-import="companies">Import CSV</button></div></div>`}`;
 }
 
@@ -1228,6 +1239,7 @@ function bindMain(){
   const fq = m.querySelector('#fc-quotas'); if(fq) fq.onclick = openQuotas;
   m.querySelectorAll('[data-lshow]').forEach(b=>b.onclick=()=>{ leadShow=b.dataset.lshow; render(); });
   m.querySelectorAll('[data-trange]').forEach(b=>b.onclick=()=>{ trafficRange=b.dataset.trange; render(); });
+  m.querySelectorAll('[data-cat]').forEach(b=>b.onclick=()=>{ catFilter=b.dataset.cat; render(); });
   m.querySelectorAll('[data-lrange]').forEach(b=>b.onclick=()=>{ leadRange=b.dataset.lrange; render(); });
   m.querySelectorAll('.quick a').forEach(a=>a.onclick=e=>e.stopPropagation());
   m.querySelectorAll('[data-lead-done]').forEach(b=>b.onclick=async e=>{ e.stopPropagation(); const l=byId(db.leads,b.dataset.leadDone); const r=await tryApi(()=>api(`/api/leads/${l.id}`,{method:'PATCH',body:{handled:!l.handledAt}})); Object.assign(l,r); render(); toast(l.handledAt?'Marked done':'Moved back to new'); });
@@ -1750,8 +1762,8 @@ function parseCSV(text){
   return rows.filter(r=>r.some(x=>x.trim()!==''));
 }
 const IMPORT_FIELDS = {
-  contacts: [['first','First name',/^(first|fname|first ?name|given)/i],['last','Last name',/^(last|lname|last ?name|surname|family)/i],['email','Email',/e-?mail/i],['phone','Phone',/phone|mobile|cell|tel/i],['linkedin','LinkedIn URL',/linkedin/i],['title','Title',/^(title|job|position|role)/i],['company','Company',/company|organi[sz]ation|account|employer/i],['vertical','Vertical',/vertical|industry|segment/i],['source','Source',/source|lead ?source|channel/i],['value','Deal value',/value|amount|deal|revenue/i],['notes','Notes',/note|comment|description/i]],
-  companies: [['name','Company name',/^(company|name|company ?name|organi[sz]ation|account)/i],['domain','Website / domain',/domain|website|url|web/i],['phone','Phone',/phone|tel/i],['vertical','Vertical',/vertical|industry|segment/i],['size','Size',/size|employees|headcount/i],['city','City',/city|town/i],['state','State',/state|province|region/i],['notes','Notes',/note|comment|description/i]],
+  contacts: [['first','First name',/^(first|fname|first ?name|given)/i],['last','Last name',/^(last|lname|last ?name|surname|family)/i],['email','Email',/e-?mail/i],['phone','Phone',/phone|mobile|cell|tel/i],['linkedin','LinkedIn URL',/linkedin/i],['title','Title',/^(title|job|position|role)/i],['company','Company',/company|organi[sz]ation|account|employer/i],['vertical','Vertical',/vertical|industry|segment|category/i],['source','Source',/source|lead ?source|channel/i],['value','Deal value',/value|amount|deal|revenue/i],['notes','Notes',/note|comment|description/i]],
+  companies: [['name','Company name',/^(company|name|company ?name|organi[sz]ation|account)/i],['domain','Website / domain',/domain|website|url|web/i],['phone','Phone',/phone|tel/i],['vertical','Vertical',/vertical|industry|segment|category/i],['size','Size',/size|employees|headcount/i],['city','City',/city|town/i],['state','State',/state|province|region/i],['notes','Notes',/note|comment|description/i]],
 };
 const importFields = kind => [...IMPORT_FIELDS[kind], ...propsFor(kind==='contacts'?'contact':'company').map(p=>[`custom.${p.key}`, p.label+' (custom)', new RegExp('^'+p.label.replace(/[.*+?^${}()|[\]\\]/g,'\\$&')+'$','i')])];
 function openImport(kind){
